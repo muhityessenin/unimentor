@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useState, useCallback } from "react"
-import { useParams } from "next/navigation"
+import { useParams, useRouter } from "next/navigation"
 import { useAuth } from "@/lib/auth-context"
 import { lessonsApi, assignmentsApi, coursesApi } from "@/lib/api"
 import type { Lesson, LessonBlock, Assignment, LessonProgress } from "@/lib/types"
@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/breadcrumb"
 import { Progress } from "@/components/ui/progress"
 import { CheckCircle2, Loader2, BookOpen, PenLine, Bot } from "lucide-react"
+import { useLocale } from "@/lib/locale-context"
 import { toast } from "sonner"
 
 /** Parse block data: the backend may return `data` as a JSON string */
@@ -37,8 +38,10 @@ function parseBlockData(block: LessonBlock): LessonBlock {
 
 export default function LessonPage() {
   const params = useParams()
+  const router = useRouter()
   const lessonId = Number(params.lessonId)
   const { user } = useAuth()
+  const { t } = useLocale()
 
   const [lesson, setLesson] = useState<Lesson | null>(null)
   const [blocks, setBlocks] = useState<LessonBlock[]>([])
@@ -65,26 +68,31 @@ export default function LessonPage() {
       setAssignment(assignData)
       // Derive courseId from module info if available
       if (lessonData.lesson.module_id) {
-        // Try to find course by scanning published courses and their modules
-        (async () => {
-          try {
-            const courses = await coursesApi.listPublished()
-            for (const c of courses) {
-              try {
-                const detail = await coursesApi.get(c.id)
-                const found = detail.modules.find((m) => m.module.id === lessonData.lesson.module_id)
-                if (found) {
+        // First check enrolled courses (much faster)
+        coursesApi.listMy()
+          .then(myCourses => {
+            const found = myCourses.find(c => c.id === lessonId /* this is likely wrong, let's just scan detail */)
+            // Actually, we should just scan the courses we have access to
+            for (const c of myCourses) {
+              coursesApi.get(c.id).then(detail => {
+                if (detail.modules.find(m => m.module.id === lessonData.lesson.module_id)) {
                   setCourseId(c.id)
-                  break
                 }
-              } catch {
-                // ignore individual course errors
-              }
+              }).catch(() => {})
             }
-          } catch {
-            // ignore errors finding course
-          }
-        })()
+          })
+          .catch(() => {
+            // Fallback to published if needed
+            coursesApi.listPublished().then(pubCourses => {
+              for (const c of pubCourses) {
+                coursesApi.get(c.id).then(detail => {
+                  if (detail.modules.find(m => m.module.id === lessonData.lesson.module_id)) {
+                    setCourseId(c.id)
+                  }
+                }).catch(() => {})
+              }
+            }).catch(() => {})
+          })
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Ошибка загрузки")
@@ -104,6 +112,30 @@ export default function LessonPage() {
       const result = await lessonsApi.complete(lessonId)
       setLessonProgress(result.progress || null)
       toast.success("Урок отмечен как пройденный!")
+      router.refresh() // Invalidate cache to show updated progress on the Course page
+      
+      // Auto-navigate to next lesson or back to course
+      if (courseId) {
+        try {
+           const detail = await coursesApi.get(courseId)
+           const allLessons = (detail.modules || []).flatMap(m => m.lessons)
+           const currentIndex = allLessons.findIndex(l => l.id === lessonId)
+           if (currentIndex >= 0 && currentIndex < allLessons.length - 1) {
+             const nextLesson = allLessons[currentIndex + 1]
+             setTimeout(() => {
+               toast.info("Переходим к следующему уроку...")
+               router.push(`/lessons/${nextLesson.id}`)
+             }, 1500)
+           } else {
+             setTimeout(() => {
+               toast.info("Возвращаемся к содержанию курса...")
+               router.push(`/courses/${courseId}`)
+             }, 1500)
+           }
+        } catch {
+           // Silently fail if course scan errors out
+        }
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Ошибка")
     } finally {
@@ -116,7 +148,7 @@ export default function LessonPage() {
   if (!lesson) return null
 
   const isCompleted = lessonProgress?.status === "completed"
-  const progressPercent = lessonProgress?.progress_percent || 0
+  const progressPercent = isCompleted ? 100 : (lessonProgress?.progress_percent || 0)
   const objectives = lesson.objectives || ""
 
   return (
@@ -125,7 +157,7 @@ export default function LessonPage() {
       <Breadcrumb>
         <BreadcrumbList>
           <BreadcrumbItem>
-            <BreadcrumbLink href="/">Главная</BreadcrumbLink>
+            <BreadcrumbLink href="/">{t("nav.home", "Home")}</BreadcrumbLink>
           </BreadcrumbItem>
           <BreadcrumbSeparator />
           <BreadcrumbItem>
@@ -147,12 +179,12 @@ export default function LessonPage() {
           {isCompleted ? (
             <div className="flex items-center gap-1.5 rounded-md bg-[hsl(var(--success))]/10 px-3 py-1.5 text-sm font-medium text-[hsl(var(--success))]">
               <CheckCircle2 className="h-4 w-4" />
-              Пройден
+              {t("lesson.completed", "Completed")}
             </div>
           ) : (
             <Button onClick={handleComplete} disabled={completing} variant="outline">
               {completing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}
-              Отметить пройденным
+              {t("lesson.markComplete", "Mark as completed")}
             </Button>
           )}
         </div>
@@ -164,18 +196,18 @@ export default function LessonPage() {
 
       {/* Tabs */}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="mt-6">
-        <TabsList className="w-full justify-start">
+          <TabsList className="w-full justify-start">
           <TabsTrigger value="material" className="gap-1.5">
             <BookOpen className="h-4 w-4" />
-            Материал
+            {t("tabs.material", "Material")}
           </TabsTrigger>
           <TabsTrigger value="homework" className="gap-1.5" disabled={!assignment}>
             <PenLine className="h-4 w-4" />
-            Домашка
+            {t("tabs.homework", "Homework")}
           </TabsTrigger>
           <TabsTrigger value="ai" className="gap-1.5">
             <Bot className="h-4 w-4" />
-            AI-тьютор
+            {t("tabs.ai", "AI Tutor")}
           </TabsTrigger>
         </TabsList>
 
